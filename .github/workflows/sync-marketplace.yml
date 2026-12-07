@@ -1,0 +1,168 @@
+name: Sync plugin SHA to the Devin marketplace
+
+# Opens or updates a PR against CognitionAI/devin-marketplace to change the SHA
+# in the Apify wrapper's requiredPlugins entry. The marketplace's root manifest
+# points to ./plugins/apify and does not change between releases.
+#
+# release.yml calls this after every stable release. To re-sync manually, run it
+# from the Actions tab: it pins the branch or tag picked in "Use workflow from".
+#
+# Prerequisites:
+#   1. A fork of CognitionAI/devin-marketplace must exist at $FORK.
+#   2. MARKETPLACE_PAT must be a PAT that can push to $FORK and create PRs in
+#      $UPSTREAM (fine-grained tokens typically must be granted access to both
+#      repositories).
+#   3. Submit the initial wrapper and root listing separately. Until they merge,
+#      a stable release succeeds without opening a marketplace PR.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit SHA of this repository to pin
+        required: true
+        type: string
+      release_url:
+        description: GitHub release URL linked from the upstream PR
+        required: false
+        type: string
+    secrets:
+      MARKETPLACE_PAT:
+        required: true
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: CognitionAI/devin-marketplace
+  FORK: apify/devin-marketplace
+  PLUGIN_NAME: apify
+  PLUGIN_URL: https://github.com/apify/apify-devin-plugin.git
+  WRAPPER: plugins/apify/.devin-plugin/plugin.json
+  PR_BRANCH: apify/update-sha
+
+jobs:
+  sync-marketplace:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: sync-marketplace
+      cancel-in-progress: false
+    steps:
+      - name: Check out the plugin repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Resolve the version and SHA to pin
+        id: plugin
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          VERSION="$(jq -r '.version' .devin-plugin/plugin.json)"
+          {
+            echo "sha=${SHA}"
+            echo "short_sha=${SHA:0:7}"
+            echo "version=${VERSION}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Pinning ${PLUGIN_NAME} ${VERSION} at ${SHA}"
+
+      - name: Check out the apify fork of devin-marketplace
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.FORK }}
+          persist-credentials: false
+          path: marketplace
+          fetch-depth: 0
+
+      - name: Sync fork's main onto upstream main
+        working-directory: marketplace
+        run: |
+          set -euo pipefail
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          git fetch upstream main
+          git checkout -B main upstream/main
+
+      - name: Validate the upstream listing and wrapper structure
+        working-directory: marketplace
+        run: python3 scripts/validate.py
+
+      - name: Re-pin the Apify wrapper
+        id: update
+        working-directory: marketplace
+        shell: python
+        env:
+          PLUGIN_SHA: ${{ steps.plugin.outputs.sha }}
+        run: |
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          wrapper = Path(os.environ["WRAPPER"])
+          if not wrapper.exists():
+              print(f"::warning::{wrapper} is not listed upstream yet. Submit the initial marketplace PR separately. Skipping sync.")
+              raise SystemExit(0)
+
+          content = wrapper.read_bytes()
+          pins = json.loads(content).get("requiredPlugins", [])
+          if len(pins) != 1 or pins[0]["source"] != "url" or pins[0]["url"] != os.environ["PLUGIN_URL"]:
+              raise SystemExit(f"{wrapper}: expected a single pin to the Apify plugin repository")
+          old_sha = pins[0]["sha"].encode()
+          sha = os.environ["PLUGIN_SHA"].encode()
+          if old_sha == sha:
+              print(f"{wrapper} already pins this commit. Nothing to sync.")
+              raise SystemExit(0)
+
+          # Keep the listing metadata and its formatting byte-for-byte intact.
+          updated, count = re.subn(rb'("sha"\s*:\s*")' + old_sha + b'"', rb'\g<1>' + sha + b'"', content)
+          if count != 1:
+              raise SystemExit(f"{wrapper}: expected exactly one matching SHA field")
+          wrapper.write_bytes(updated)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("changed=true", file=out)
+
+      - name: Verify the updated marketplace pin
+        if: steps.update.outputs.changed == 'true'
+        working-directory: marketplace
+        run: python3 scripts/validate.py --fetch
+
+      - name: Open or update the marketplace PR
+        if: steps.update.outputs.changed == 'true'
+        working-directory: marketplace
+        env:
+          GH_TOKEN: ${{ secrets.MARKETPLACE_PAT }}
+          VERSION: ${{ steps.plugin.outputs.version }}
+          PLUGIN_SHA: ${{ steps.plugin.outputs.sha }}
+          SHORT_SHA: ${{ steps.plugin.outputs.short_sha }}
+          RELEASE_URL: ${{ inputs.release_url }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "apify-bot"
+          git config user.email "actions@apify.com"
+          git checkout -B "$PR_BRANCH"
+          git add -- "$WRAPPER"
+          git commit -m "Update ${PLUGIN_NAME} plugin to v${VERSION} (${SHORT_SHA})"
+          gh auth setup-git
+          git push --force-with-lease origin "$PR_BRANCH"
+
+          fork_owner="${FORK%%/*}"
+          commit_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${PLUGIN_SHA}"
+          title="Update ${PLUGIN_NAME} plugin to v${VERSION} (${SHORT_SHA})"
+          body="Automated re-pin of the \`${PLUGIN_NAME}\` plugin (\`${PLUGIN_URL}\`) to [\`${SHORT_SHA}\`](${commit_url}), version \`${VERSION}\`, opened by the \`sync-marketplace\` workflow in \`${GITHUB_REPOSITORY}\`."
+          if [ -n "${RELEASE_URL:-}" ]; then
+            body="${body}"$'\n\n'"Release notes: ${RELEASE_URL}"
+          fi
+
+          # The REST API supports owner:branch for organization-owned forks.
+          pulls="repos/${UPSTREAM}/pulls"
+          head="${fork_owner}:${PR_BRANCH}"
+          existing="$(gh api --method GET "$pulls" -f state=open -f base=main -f head="$head" --jq '.[0].number // empty')"
+
+          if [ -n "$existing" ]; then
+            gh api --method PATCH "$pulls/$existing" -f title="$title" -f body="$body" --jq '.html_url'
+          else
+            gh api --method POST "$pulls" -f base=main -f head="$head" \
+              -f title="$title" -f body="$body" --jq '.html_url'
+          fi

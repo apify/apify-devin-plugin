@@ -2,6 +2,7 @@
   "name": "apify",
   "version": "1.0.0",
   "description": "Run ready-made Actors from Apify, the largest marketplace of tools for AI, or build and publish your own.",
+  "shortDescription": "Run or build Apify Actors for web data",
   "author": {
     "name": "Apify",
     "email": "support@apify.com"
