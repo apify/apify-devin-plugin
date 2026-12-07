@@ -1,0 +1,168 @@
+name: Sync plugin SHA to the Devin marketplace
+
+# Opens (or updates) a PR against CognitionAI/devin-marketplace that re-pins the
+# apify entry in .devin-plugin/plugin.json (optionalPlugins, matched by
+# $PLUGIN_URL) to a commit of this repo. Marketplace entries carry only
+# url + sha; the plugin's own manifest at that sha supplies the version. The
+# marketplace's scripts/validate.py --fix keeps the manifest canonical, and
+# --fetch confirms every pinned sha resolves upstream.
+#
+# release.yml calls this after every stable release. To re-sync manually, run it
+# from the Actions tab: it pins the branch or tag picked in "Use workflow from".
+#
+# Prerequisites:
+#   1. A fork of CognitionAI/devin-marketplace must exist at $FORK.
+#   2. MARKETPLACE_PAT must be a PAT that can push to $FORK and create PRs in
+#      $UPSTREAM (fine-grained tokens typically must be granted access to both
+#      repositories).
+#   3. The apify entry must already be merged upstream (update-only — it does
+#      not create the entry on the first run).
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit SHA of this repository to pin
+        required: true
+        type: string
+      release_url:
+        description: GitHub release URL linked from the upstream PR
+        required: false
+        type: string
+    secrets:
+      MARKETPLACE_PAT:
+        required: true
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: CognitionAI/devin-marketplace
+  FORK: apify/devin-marketplace
+  PLUGIN_NAME: apify
+  PLUGIN_URL: https://github.com/apify/apify-devin-plugin.git
+  PR_BRANCH: apify/update-sha
+
+jobs:
+  sync-marketplace:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: sync-marketplace
+      cancel-in-progress: false
+    steps:
+      - name: Check out the plugin repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Resolve the version and SHA to pin
+        id: plugin
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          VERSION="$(jq -r '.version' .devin-plugin/plugin.json)"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHA:0:7}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Pinning ${PLUGIN_NAME} ${VERSION} at ${SHA}"
+
+      - name: Check out the apify fork of devin-marketplace
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.FORK }}
+          persist-credentials: false
+          path: marketplace
+          fetch-depth: 0
+
+      - name: Sync fork's main onto upstream main
+        working-directory: marketplace
+        run: |
+          set -euo pipefail
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          git fetch upstream main
+          git checkout -B main upstream/main
+
+      - name: Re-pin the apify entry and validate the marketplace
+        id: update
+        working-directory: marketplace
+        env:
+          PLUGIN_SHA: ${{ steps.plugin.outputs.sha }}
+        run: |
+          set -euo pipefail
+          manifest=.devin-plugin/plugin.json
+          ours='type == "object" and .url == env.PLUGIN_URL and (has("path") | not)'
+
+          # Update-only: bail out cleanly if the entry isn't upstream yet.
+          if ! jq -e "any(.optionalPlugins[]; ${ours})" "$manifest" >/dev/null; then
+            echo "::warning::No '${PLUGIN_URL}' entry found in ${UPSTREAM} yet — submit the first PR manually. Skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          jq --indent 2 --arg sha "$PLUGIN_SHA" \
+            "(.optionalPlugins[] | select(${ours}) | .sha) = \$sha" \
+            "$manifest" > "${manifest}.tmp"
+          mv "${manifest}.tmp" "$manifest"
+
+          python3 scripts/validate.py --fix
+          python3 scripts/validate.py --fetch
+
+          others="del(.optionalPlugins) + {others: (.optionalPlugins | map(select((${ours}) | not)))}"
+          if [ "$(git show "HEAD:${manifest}" | jq -c "$others")" != "$(jq -c "$others" "$manifest")" ]; then
+            git diff "$manifest"
+            echo "::error::Canonicalizing ${manifest} changes entries other than '${PLUGIN_URL}'; ${UPSTREAM} main is not canonical. Re-run after upstream fixes it."
+            exit 1
+          fi
+
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update the marketplace PR
+        if: steps.update.outputs.skip != 'true'
+        working-directory: marketplace
+        env:
+          GH_TOKEN: ${{ secrets.MARKETPLACE_PAT }}
+          VERSION: ${{ steps.plugin.outputs.version }}
+          PLUGIN_SHA: ${{ steps.plugin.outputs.sha }}
+          SHORT_SHA: ${{ steps.plugin.outputs.short_sha }}
+          RELEASE_URL: ${{ inputs.release_url }}
+        run: |
+          set -euo pipefail
+
+          if git diff --quiet .devin-plugin/plugin.json; then
+            echo "devin-marketplace already pinned to ${PLUGIN_SHA} (${VERSION}); nothing to do."
+            exit 0
+          fi
+
+          git config user.name "apify-bot"
+          git config user.email "actions@apify.com"
+          git checkout -B "$PR_BRANCH"
+          git add .devin-plugin/plugin.json
+          git commit -m "Update ${PLUGIN_NAME} plugin to v${VERSION} (${SHORT_SHA})"
+          gh auth setup-git
+          git push --force-with-lease origin "$PR_BRANCH"
+
+          fork_owner="${FORK%%/*}"
+          commit_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${PLUGIN_SHA}"
+          title="Update ${PLUGIN_NAME} plugin to v${VERSION} (${SHORT_SHA})"
+          body="Automated re-pin of the \`${PLUGIN_NAME}\` plugin (\`${PLUGIN_URL}\`) to [\`${SHORT_SHA}\`](${commit_url}), version \`${VERSION}\`, opened by the \`sync-marketplace\` workflow in \`${GITHUB_REPOSITORY}\`."
+          if [ -n "${RELEASE_URL:-}" ]; then
+            body="${body}"$'\n\n'"Release notes: ${RELEASE_URL}"
+          fi
+
+          # `gh pr list --head` rejects "owner:branch", so filter the fork owner separately.
+          existing="$(gh pr list --repo "$UPSTREAM" \
+            --head "$PR_BRANCH" --base main --state open \
+            --json number,headRepositoryOwner \
+            --jq "map(select(.headRepositoryOwner.login == \"${fork_owner}\"))[0].number // empty")"
+
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --repo "$UPSTREAM" --title "$title" --body "$body"
+            echo "Updated existing PR #${existing}."
+          else
+            gh pr create --repo "$UPSTREAM" \
+              --base main \
+              --head "${fork_owner}:${PR_BRANCH}" \
+              --title "$title" \
+              --body "$body"
+          fi
